@@ -1,0 +1,403 @@
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local LocalPlayer = Players.LocalPlayer
+
+_G.AutoFarmDinos = true
+
+local AQUATIC_ZONE_CFRAME = CFrame.new(6813.8, -3995.0, 6670.0)
+local SURFACE_PLOT_CFRAME = CFrame.new(6944.8, 6.5, 6542.3)
+
+local AQUATIC_ZONE_CENTER = Vector3.new(6813.8, -4022.4, 6670.0)
+local AQUATIC_BOSS_CENTER = Vector3.new(6813.8, -4022.4, 6670.0)
+
+local MAX_HOLD_TIMEOUT = 1.8
+local TIME_TO_STAY_BASE = 2.0
+local SAFE_HOVER_HEIGHT = 4.0
+local MAX_STEP_TIMEOUT = 7.0
+
+local function parseCash(cashInput)
+    if not cashInput then return 0 end
+    local str = tostring(cashInput)
+    if str == "" then return 0 end
+    
+    local numStr = str:gsub("[%$%,%/s%a]", "")
+    local num = tonumber(numStr) or 0
+    local lower = str:lower()
+    
+    if lower:find("qa") or lower:find("qd") or lower:find("qi") or lower:find("q") then
+        num = num * 1e15
+    elseif lower:find("t") then 
+        num = num * 1e12
+    elseif lower:find("b") then 
+        num = num * 1e9
+    elseif lower:find("m") then 
+        num = num * 1e6
+    elseif lower:find("k") then 
+        num = num * 1e3
+    end
+    return num
+end
+
+local function getCharacterRoot()
+    local char = LocalPlayer.Character
+    if not char or not char.Parent then return nil, nil end
+    
+    local hum = char:FindFirstChildWhichIsA("Humanoid")
+    if hum and hum.Health <= 0 then return nil, nil end
+
+    local root = char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart")
+    if not root or not root.Parent then return nil, nil end
+
+    return char, root
+end
+
+local function waitForAliveCharacter()
+    local char, root = getCharacterRoot()
+    if char and root then return char, root end
+
+    task.wait(0.5)
+    local pcallStatus, newChar = pcall(function() return LocalPlayer.CharacterAdded:Wait() end)
+    if not pcallStatus or not newChar then return nil, nil end
+
+    local newRoot = newChar:WaitForChild("HumanoidRootPart", 4)
+    task.wait(1.0)
+    return newChar, newRoot
+end
+
+local function getModelCFrame(model)
+    if not model then return nil, nil end
+    if model:IsA("BasePart") then
+        return model.CFrame, model.Position
+    elseif model.PrimaryPart then
+        return model.PrimaryPart.CFrame, model.PrimaryPart.Position
+    end
+    local basePart = model:FindFirstChildWhichIsA("BasePart", true)
+    if basePart then
+        return basePart.CFrame, basePart.Position
+    end
+    return nil, nil
+end
+
+local function isTheBoss(obj, dinoName, pos)
+    local fullPath = tostring(obj:GetFullName() or ""):lower()
+    local objName = tostring(obj.Name or ""):lower()
+    local dinoStr = tostring(dinoName or ""):lower()
+    
+    local prompt = obj:FindFirstChildWhichIsA("ProximityPrompt", true)
+    if not prompt then
+        return true
+    end
+
+    if objName:find("boss") or fullPath:find("boss") or dinoStr:find("boss") or
+       objName:find("elix") or fullPath:find("elix") or dinoStr:find("elix") or
+       objName:find("king") or fullPath:find("king") or dinoStr:find("king") or
+       objName:find("titan") or fullPath:find("titan") or dinoStr:find("titan") or
+       objName:find("monster") or fullPath:find("monster") then
+        return true
+    end
+
+    local hum = obj:FindFirstChildWhichIsA("Humanoid", true)
+    if hum and (hum.MaxHealth > 1000 or hum.Health > 1000) then
+        return true
+    end
+
+    if pos then
+        local distToBossCenter = (pos - AQUATIC_BOSS_CENTER).Magnitude
+        if distToBossCenter < 30 then return true end
+    end
+
+    return false
+end
+
+local function isTargetDinosaur(obj, dinoName, attributes, dinoLabel, pos)
+    local fullPath = tostring(obj:GetFullName() or ""):lower()
+    local objName = tostring(obj.Name or ""):lower()
+    local nameStr = tostring(dinoName or ""):lower()
+
+    if pos then
+        local distToZone = (pos - AQUATIC_ZONE_CENTER).Magnitude
+        local inDepthZone = (pos.Y < -3700)
+        
+        if distToZone < 650 or inDepthZone then
+            local title = dinoName ~= "" and dinoName or "Aquatic Eldritch Dino"
+            if nameStr:find("shoni") or objName:find("shoni") or fullPath:find("shoni") then title = "Magic Shonisaurus" end
+            if nameStr:find("liop") or objName:find("liop") or fullPath:find("liop") then title = "Magic Liopleurodon" end
+            return true, title
+        end
+    end
+
+    return false, nil
+end
+
+local function claimTargetDinoInstant(dinoModel, dinoCFrame)
+    local prompt = dinoModel:FindFirstChildWhichIsA("ProximityPrompt", true)
+    local char, rootPart = getCharacterRoot()
+    if not char or not rootPart then return false end
+    
+    local startTime = tick()
+
+    pcall(function()
+        for _, part in ipairs(char:GetDescendants()) do
+            if part:IsA("BasePart") then part.CanTouch = false end
+        end
+    end)
+
+    local isClaimed = false
+
+    while (tick() - startTime) < MAX_HOLD_TIMEOUT do
+        local currentChar, currentRoot = getCharacterRoot()
+        if not currentChar or not currentRoot then break end
+
+        if not dinoModel or not dinoModel.Parent or (prompt and not prompt.Parent) then
+            isClaimed = true
+            break
+        end
+
+        if currentRoot and dinoCFrame then
+            currentRoot.CFrame = dinoCFrame * CFrame.new(0, SAFE_HOVER_HEIGHT, 0)
+            currentRoot.AssemblyLinearVelocity = Vector3.new(0, 0, 0)
+        end
+
+        if prompt and prompt.Parent then
+            pcall(function()
+                if fireproximityprompt then
+                    fireproximityprompt(prompt)
+                else
+                    prompt:InputHoldBegin()
+                end
+            end)
+        end
+        
+        pcall(function()
+            if keypress then
+                keypress(0x45)
+                task.wait(0.04)
+                keyrelease(0x45)
+            else
+                VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+                task.wait(0.04)
+                VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+            end
+        end)
+
+        task.wait(0.05)
+    end
+    
+    pcall(function()
+        local aliveChar = LocalPlayer.Character
+        if aliveChar then
+            for _, part in ipairs(aliveChar:GetDescendants()) do
+                if part:IsA("BasePart") then part.CanTouch = true end
+            end
+        end
+    end)
+
+    return isClaimed
+end
+
+local function scanTargetDinosOptimized()
+    local char, rootPart = getCharacterRoot()
+    if not char or not rootPart then return {} end
+
+    local playerPos = rootPart.Position
+    local list = {}
+    local modelCount = 0
+
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        if obj:IsA("Model") then
+            modelCount = modelCount + 1
+            if modelCount % 80 == 0 then
+                task.wait(0.02)
+            end
+
+            local objName = tostring(obj.Name or "")
+            local isTemplate = objName:find("LabelPoint") or objName:find("Template") or objName:find("Anchor") or objName:find("Attachment")
+            local isPlayerChar = (Players:FindFirstChild(objName) ~= nil)
+
+            if not isTemplate and not isPlayerChar then
+                local cframe, pos = getModelCFrame(obj)
+                
+                if pos and pos.Magnitude > 1 then
+                    local dinoLabel = obj:FindFirstChildWhichIsA("BillboardGui", true) or obj:FindFirstChildWhichIsA("SurfaceGui", true)
+                    local attributes = obj:GetAttributes()
+                    local dinoName = tostring(attributes.DinoName or attributes.Name or obj.Name or "")
+
+                    if not isTheBoss(obj, dinoName, pos) then
+                        local isMatch, matchedTitle = isTargetDinosaur(obj, dinoName, attributes, dinoLabel, pos)
+                        
+                        if isMatch then
+                            local cashText = attributes.CashPerSecond or attributes.Income
+                            if not cashText and dinoLabel then
+                                for _, label in ipairs(dinoLabel:GetDescendants()) do
+                                    if label:IsA("TextLabel") then
+                                        local txt = tostring(label.Text or "")
+                                        if txt:find("%$") or txt:find("/s") or txt:find("Qa") or txt:find("T") then
+                                            cashText = txt
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+
+                            local cashTextStr = tostring(cashText or "")
+                            local cashVal = parseCash(cashTextStr)
+                            local distance = math.floor((pos - playerPos).Magnitude)
+
+                            table.insert(list, {
+                                model = obj,
+                                name = matchedTitle or dinoName,
+                                cashText = cashTextStr ~= "" and cashTextStr or "Top Tier",
+                                cashVal = cashVal > 0 and cashVal or 100e15,
+                                distance = distance,
+                                pos = pos,
+                                cframe = cframe
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    table.sort(list, function(a, b)
+        if a.cashVal ~= b.cashVal then return a.cashVal > b.cashVal end
+        return a.distance < b.distance
+    end)
+
+    return list
+end
+
+local function loadWabiSabiUI()
+    pcall(function()
+        loadstring(game:HttpGet("https://scripts.wabisabi.mom/wabi-sabi-ui-lib.lua"))()
+        local Library = WabiSabi
+        if not Library then return end
+
+        local Window = Library:CreateWindow({
+            Title = "Auto Farm OP Dino",
+            SubTitle = "Real or Cake",
+            Size = Vector2.new(500, 260),
+            Resize = true,
+        })
+
+        local MainTab = Window:AddTab({ Title = "Aquatic Zone", Icon = "house" })
+
+        MainTab:AddToggle({ 
+            Id = "auto_farm_toggle", 
+            Title = "Enable Auto-Farm (Aquatic Zone)", 
+            Default = _G.AutoFarmDinos, 
+            Callback = function(value)
+                _G.AutoFarmDinos = value
+            end 
+        })
+    end)
+end
+
+local function loadFallbackUI()
+    pcall(function()
+        local parentGui = LocalPlayer:WaitForChild("PlayerGui")
+        local oldGui = parentGui:FindFirstChild("DinoAutoFarmPanel")
+        if oldGui then oldGui:Destroy() end
+
+        local screenGui = Instance.new("ScreenGui")
+        screenGui.Name = "DinoAutoFarmPanel"
+        screenGui.ResetOnSpawn = false
+        screenGui.Parent = parentGui
+
+        local mainFrame = Instance.new("Frame")
+        mainFrame.Size = UDim2.new(0, 280, 0, 100)
+        mainFrame.Position = UDim2.new(0, 20, 0.35, 0)
+        mainFrame.BackgroundColor3 = Color3.fromRGB(12, 16, 26)
+        mainFrame.BorderSizePixel = 2
+        mainFrame.BorderColor3 = Color3.fromRGB(0, 200, 255)
+        mainFrame.ClipsDescendants = true
+        mainFrame.Active = true
+        mainFrame.Draggable = true
+        mainFrame.Parent = screenGui
+
+        local titleLabel = Instance.new("TextLabel")
+        titleLabel.Size = UDim2.new(1, 0, 0, 34)
+        titleLabel.BackgroundColor3 = Color3.fromRGB(18, 24, 40)
+        titleLabel.BackgroundTransparency = 0.1
+        titleLabel.Text = "AQUATIC DINO BOT"
+        titleLabel.TextColor3 = Color3.fromRGB(0, 240, 255)
+        titleLabel.TextSize = 13
+        titleLabel.Font = Enum.Font.SourceSansBold
+        titleLabel.Parent = mainFrame
+
+        local toggleBtn = Instance.new("TextButton")
+        toggleBtn.Size = UDim2.new(0.9, 0, 0, 38)
+        toggleBtn.Position = UDim2.new(0.05, 0, 0.45, 0)
+        toggleBtn.BackgroundColor3 = Color3.fromRGB(0, 150, 220)
+        toggleBtn.Text = "ON / OFF AUTO-FARM"
+        toggleBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        toggleBtn.TextSize = 11
+        toggleBtn.Font = Enum.Font.SourceSansBold
+        toggleBtn.Parent = mainFrame
+
+        toggleBtn.MouseButton1Click:Connect(function()
+            _G.AutoFarmDinos = not _G.AutoFarmDinos
+        end)
+    end)
+end
+
+task.spawn(function()
+    if not pcall(loadWabiSabiUI) then
+        loadFallbackUI()
+    end
+
+    while true do
+        if _G.AutoFarmDinos then
+            local stepStartTime = tick()
+
+            pcall(function()
+                local char, currentRoot = waitForAliveCharacter()
+                if not char or not currentRoot then return end
+
+                stepStartTime = tick()
+                currentRoot.CFrame = AQUATIC_ZONE_CFRAME
+                task.wait(0.6)
+
+                local aliveChar, aliveRoot = getCharacterRoot()
+                if not aliveChar or not aliveRoot then return end
+
+                stepStartTime = tick()
+                local targetDinos = scanTargetDinosOptimized()
+
+                if #targetDinos > 0 then
+                    local topDino = targetDinos[1]
+                    
+                    local activeChar, activeRoot = getCharacterRoot()
+                    if activeChar and activeRoot then
+                        activeRoot.CFrame = topDino.cframe * CFrame.new(0, SAFE_HOVER_HEIGHT, 0)
+                        task.wait(0.25)
+
+                        stepStartTime = tick()
+                        claimTargetDinoInstant(topDino.model, topDino.cframe)
+                    end
+                end
+
+                stepStartTime = tick()
+                local freshChar, freshRoot = getCharacterRoot()
+                if freshChar and freshRoot then
+                    freshRoot.CFrame = SURFACE_PLOT_CFRAME
+                end
+                task.wait(TIME_TO_STAY_BASE)
+            end)
+
+            local elapsedTime = tick() - stepStartTime
+            if elapsedTime > MAX_STEP_TIMEOUT then
+                pcall(function()
+                    local recoveryChar, recoveryRoot = getCharacterRoot()
+                    if recoveryChar and recoveryRoot then
+                        recoveryRoot.CFrame = SURFACE_PLOT_CFRAME
+                    end
+                end)
+                task.wait(1.5)
+            end
+        else
+            task.wait(0.5)
+        end
+    end
+end)
